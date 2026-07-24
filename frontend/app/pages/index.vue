@@ -4,7 +4,6 @@ definePageMeta({
 })
 
 const auth = useAuthStore()
-const router = useRouter()
 
 onMounted(async () => {
   if (auth.isLoggedIn) {
