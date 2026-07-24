@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import type { ApiResponse, BillingInfo } from '~/types/api'
+import type { ApiResponse, BillingStats } from '~/types/api'
+import { formatQuota, formatCount } from '~/utils/quota'
 
 definePageMeta({
   layout: 'dashboard',
@@ -7,75 +8,122 @@ definePageMeta({
   title: '账单'
 })
 
+const auth = useAuthStore()
 const { apiGet } = useApi()
 
-const billing = ref<BillingInfo | null>(null)
+const billing = ref<BillingStats | null>(null)
 const loading = ref(true)
+const loadError = ref<string | null>(null)
 
-onMounted(async () => {
+// 账户剩余额度不在 billing 接口里，它在 /v0/user/self 的 quota 字段上。
+const remainingQuota = computed(() => auth.user?.quota ?? null)
+
+async function load() {
+  loading.value = true
+  loadError.value = null
   try {
-    const res = await apiGet<ApiResponse<BillingInfo>>('/v0/user/billing')
+    const [res] = await Promise.all([
+      apiGet<ApiResponse<BillingStats>>('/v0/user/billing', { silent: true }),
+      auth.refreshSelf()
+    ])
     billing.value = res.data
-  } catch {
-    // handled
+  } catch (err) {
+    loadError.value = toErrorMessage(err, '账单加载失败')
   } finally {
     loading.value = false
   }
-})
+}
+
+onMounted(load)
 </script>
 
 <template>
   <div>
+    <UAlert
+      v-if="loadError"
+      class="mb-6"
+      color="error"
+      variant="subtle"
+      icon="i-lucide-circle-alert"
+      title="账单加载失败"
+      :description="loadError"
+    >
+      <template #actions>
+        <UButton size="xs" color="error" variant="outline" @click="load">重试</UButton>
+      </template>
+    </UAlert>
 
-    <div class="grid grid-cols-1 md:grid-cols-3 gap-6 mb-8">
+    <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-4 mb-8">
       <UCard>
-        <div class="text-center">
-          <UIcon name="i-lucide-wallet" class="size-10 text-primary mx-auto mb-2" />
-          <p class="text-sm text-gray-500">总配额</p>
-          <p class="text-2xl font-bold">{{ billing ? (billing.total_quota / 100000000).toFixed(2) : '--' }}</p>
+        <div class="flex items-center gap-3">
+          <UIcon name="i-lucide-wallet" class="size-8 text-primary shrink-0" />
+          <div class="min-w-0">
+            <p class="text-sm text-muted">账户剩余额度</p>
+            <p class="text-2xl font-bold">{{ formatQuota(remainingQuota) }}</p>
+          </div>
         </div>
       </UCard>
       <UCard>
-        <div class="text-center">
-          <UIcon name="i-lucide-credit-card" class="size-10 text-green-500 mx-auto mb-2" />
-          <p class="text-sm text-gray-500">剩余额度</p>
-          <p class="text-2xl font-bold">{{ billing ? (billing.remaining_quota / 100000000).toFixed(2) : '--' }}</p>
+        <div class="flex items-center gap-3">
+          <UIcon name="i-lucide-trending-down" class="size-8 text-warning shrink-0" />
+          <div class="min-w-0">
+            <p class="text-sm text-muted">累计消耗额度</p>
+            <p class="text-2xl font-bold">{{ formatQuota(billing?.total_quota) }}</p>
+          </div>
         </div>
       </UCard>
       <UCard>
-        <div class="text-center">
-          <UIcon name="i-lucide-bar-chart-3" class="size-10 text-blue-500 mx-auto mb-2" />
-          <p class="text-sm text-gray-500">已用额度</p>
-          <p class="text-2xl font-bold">{{ billing ? (billing.used_quota / 100000000).toFixed(2) : '--' }}</p>
+        <div class="flex items-center gap-3">
+          <UIcon name="i-lucide-phone-call" class="size-8 text-info shrink-0" />
+          <div class="min-w-0">
+            <p class="text-sm text-muted">累计调用次数</p>
+            <p class="text-2xl font-bold">{{ formatCount(billing?.call_count) }}</p>
+          </div>
+        </div>
+      </UCard>
+      <UCard>
+        <div class="flex items-center gap-3">
+          <UIcon name="i-lucide-hash" class="size-8 text-success shrink-0" />
+          <div class="min-w-0">
+            <p class="text-sm text-muted">累计 Token</p>
+            <p class="text-2xl font-bold">{{ formatCount(billing?.total_tokens) }}</p>
+          </div>
         </div>
       </UCard>
     </div>
 
     <UCard>
       <template #header>
-        <h2 class="font-semibold">使用统计</h2>
+        <h2 class="font-semibold">用量明细</h2>
       </template>
-      <div v-if="billing" class="space-y-4">
-        <div class="flex justify-between py-2 border-b border-gray-100 dark:border-gray-800">
-          <span class="text-gray-500">总调用次数</span>
-          <span class="font-semibold">{{ billing.total_calls }}</span>
+
+      <div v-if="loading" class="text-center py-8 text-muted">加载中...</div>
+
+      <dl v-else-if="billing" class="divide-y divide-default">
+        <div class="flex justify-between py-3">
+          <dt class="text-muted">账户剩余额度</dt>
+          <dd class="font-semibold">{{ formatQuota(remainingQuota) }}</dd>
         </div>
-        <div class="flex justify-between py-2 border-b border-gray-100 dark:border-gray-800">
-          <span class="text-gray-500">总配额</span>
-          <span class="font-semibold">{{ (billing.total_quota / 100000000).toFixed(2) }}</span>
+        <div class="flex justify-between py-3">
+          <dt class="text-muted">累计消耗额度</dt>
+          <dd class="font-semibold">{{ formatQuota(billing.total_quota) }}</dd>
         </div>
-        <div class="flex justify-between py-2 border-b border-gray-100 dark:border-gray-800">
-          <span class="text-gray-500">已用额度</span>
-          <span class="font-semibold text-blue-600">{{ (billing.used_quota / 100000000).toFixed(2) }}</span>
+        <div class="flex justify-between py-3">
+          <dt class="text-muted">累计调用次数</dt>
+          <dd class="font-semibold">{{ formatCount(billing.call_count) }}</dd>
         </div>
-        <div class="flex justify-between py-2">
-          <span class="text-gray-500">剩余额度</span>
-          <span class="font-semibold text-green-600">{{ (billing.remaining_quota / 100000000).toFixed(2) }}</span>
+        <div class="flex justify-between py-3">
+          <dt class="text-muted">累计 Token 数</dt>
+          <dd class="font-semibold">{{ formatCount(billing.total_tokens) }}</dd>
         </div>
-      </div>
-      <div v-else-if="loading" class="text-center py-8 text-gray-500">
-        加载中...
-      </div>
+      </dl>
+
+      <template #footer>
+        <p class="text-xs text-muted">
+          消耗额度、调用次数和 Token 数来自调用日志聚合；账户剩余额度来自账户资料。
+          额度不足时可联系管理员调整或使用充值码。
+        </p>
+      </template>
     </UCard>
   </div>
 </template>
