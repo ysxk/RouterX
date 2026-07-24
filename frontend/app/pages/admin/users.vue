@@ -2,10 +2,13 @@
 import type {
   PaginatedResponse,
   UserBrief,
+  UserGroupInfo,
   CreateUserRequest,
   UpdateUserRequest,
   UpdateQuotaRequest,
 } from '~/types/api'
+import { useConfirm } from '~/composables/useConfirm'
+import { formatQuota } from '~/utils/quota'
 
 definePageMeta({
   layout: 'dashboard',
@@ -13,9 +16,35 @@ definePageMeta({
   title: '用户管理'
 })
 
-const quotaUnit = 100000000
+const quotaUnit = QUOTA_PER_UNIT
+const auth = useAuthStore()
 const { apiGet, apiPost, apiPut, apiPatch, apiDelete } = useApi()
+const { confirm } = useConfirm()
 const toast = useToast()
+
+const columns = [
+  { key: 'username', label: '用户' },
+  { key: 'role', label: '角色' },
+  { key: 'quota', label: '额度', class: 'text-right' },
+  { key: 'group', label: '分组' },
+  { key: 'status', label: '状态' },
+  { key: 'actions', label: '操作' }
+]
+
+const listState = computed<'loading' | 'ready' | 'empty'>(() => {
+  if (loading.value && users.value.length === 0) return 'loading'
+  return users.value.length ? 'ready' : 'empty'
+})
+
+/**
+ * 普通管理员只能管理普通用户 —— 不能删除或降级管理员和超管（§5.2 权限边界）。
+ * 超管也不该在列表里给自己留删除入口。
+ */
+function canManage(user: UserBrief): boolean {
+  if (user.id === auth.user?.id) return false
+  if (user.role >= 1) return auth.isSuperAdmin
+  return true
+}
 
 const users = ref<UserBrief[]>([])
 const total = ref(0)
@@ -27,8 +56,29 @@ const statusFilter = ref<number | undefined>()
 const groupFilterText = ref('')
 const loading = ref(false)
 
+/**
+ * 表单形状和请求体不完全一样：表单里所有字段都有具体初值（不存在「未填」态），
+ * 而 group_id 的 null 是有意义的 —— 它表示「清除分组」，不能退化成 undefined。
+ */
+interface CreateUserForm {
+  username: string
+  password: string
+  display_name: string
+  email: string
+  role: number
+  quota: number
+  group_id: number | null
+}
+
+interface EditUserForm {
+  display_name: string
+  email: string
+  status: number
+  group_id: number | null
+}
+
 const showCreate = ref(false)
-const createForm = reactive<CreateUserRequest>({
+const createForm = reactive<CreateUserForm>({
   username: '',
   password: '',
   display_name: '',
@@ -39,10 +89,40 @@ const createForm = reactive<CreateUserRequest>({
 })
 const createQuotaText = ref('1')
 const createGroupText = ref('')
+
+/**
+ * 分组下拉的数据源。
+ * 之前这里是让管理员手输一个裸数字 group_id —— 既记不住也校验不了。
+ */
+const groups = ref<UserGroupInfo[]>([])
+
+const groupItems = computed(() => [
+  { label: '默认分组（无）', value: '' },
+  ...groups.value.map(g => ({ label: `${g.name}（×${(g.ratio ?? 1).toFixed(2)}）`, value: String(g.id) }))
+])
+
+const groupFilterItems = computed(() => [
+  { label: '全部分组', value: '' },
+  ...groups.value.map(g => ({ label: g.name ?? String(g.id), value: String(g.id) }))
+])
+
+async function fetchGroups() {
+  try {
+    const res = await apiGet<PaginatedResponse<UserGroupInfo>>('/v0/admin/groups?page=1&page_size=100', { silent: true })
+    groups.value = res.data?.data ?? []
+  } catch {
+    // 分组拿不到时仍可管理用户，只是下拉为空
+  }
+}
+
+function groupLabel(groupID: number | null | undefined): string {
+  if (groupID === null || groupID === undefined) return '默认'
+  return groups.value.find(g => g.id === groupID)?.name ?? `#${groupID}`
+}
 const createLoading = ref(false)
 
 const editUser = ref<UserBrief | null>(null)
-const editForm = reactive<UpdateUserRequest>({
+const editForm = reactive<EditUserForm>({
   display_name: '',
   email: '',
   status: 1,
@@ -179,9 +259,20 @@ async function handleQuota() {
 }
 
 async function handleDelete(user: UserBrief) {
-  if (!confirm(`确定删除用户 "${user.username}"？`)) return
+  const ok = await confirm({
+    title: `删除用户「${user.username}」？`,
+    description: '删除后该用户无法登录，其 API Key 也会立即失效。',
+    consequences: [
+      '该用户的所有 API Key 调用会返回 token_forbidden',
+      '历史调用日志和额度流水仍会保留'
+    ],
+    confirmLabel: '删除',
+    color: 'error',
+    requireText: user.username
+  })
+  if (!ok) return
   await apiDelete(`/v0/admin/user/${user.id}`)
-  toast.add({ title: '成功', description: '用户已删除', color: 'success' })
+  toast.add({ title: '已删除', description: `${user.username} 已删除`, color: 'success' })
   await fetchUsers()
 }
 
@@ -270,142 +361,184 @@ function resetAndFetch() {
   fetchUsers()
 }
 
-onMounted(() => fetchUsers())
+onMounted(() => {
+  fetchUsers()
+  fetchGroups()
+})
 watch(page, () => fetchUsers())
 </script>
 
 <template>
   <div>
-    <div class="flex flex-wrap justify-between items-center gap-3 mb-4">
-      <div class="flex flex-wrap gap-2">
-        <UInput v-model="keyword" placeholder="搜索用户" @input="resetAndFetch" />
-        <USelect v-model="roleFilter" :items="roleFilterItems" class="w-36" @change="resetAndFetch" />
-        <USelect v-model="statusFilter" :items="statusFilterItems" class="w-36" @change="resetAndFetch" />
-        <UInput v-model="groupFilterText" placeholder="分组 ID" class="w-28" @input="resetAndFetch" />
+    <RxPageHeader description="额度调整会写入额度流水，可在「额度流水」中追溯。普通管理员不能创建或降级管理员账号。">
+      <template #actions>
+        <UButton icon="i-lucide-plus" @click="showCreate = true">创建用户</UButton>
+      </template>
+    </RxPageHeader>
+
+    <div class="flex flex-wrap items-end gap-3 mb-4">
+      <div class="min-w-[12rem]">
+        <label class="block text-xs text-muted mb-1">搜索</label>
+        <UInput v-model="keyword" placeholder="用户名或邮箱" class="w-full" @input="resetAndFetch" />
       </div>
-      <UButton @click="showCreate = true">创建用户</UButton>
+      <div class="min-w-[9rem]">
+        <label class="block text-xs text-muted mb-1">角色</label>
+        <USelect v-model="roleFilter" :items="roleFilterItems" class="w-full" @change="resetAndFetch" />
+      </div>
+      <div class="min-w-[9rem]">
+        <label class="block text-xs text-muted mb-1">状态</label>
+        <USelect v-model="statusFilter" :items="statusFilterItems" class="w-full" @change="resetAndFetch" />
+      </div>
+      <div class="min-w-[10rem]">
+        <label class="block text-xs text-muted mb-1">分组</label>
+        <USelect
+          v-model="groupFilterText"
+          :items="groupFilterItems"
+          placeholder="全部分组"
+          class="w-full"
+          @update:model-value="resetAndFetch"
+        />
+      </div>
     </div>
 
-    <div class="overflow-x-auto rounded border border-gray-200">
-      <table class="min-w-full text-sm">
-        <thead class="bg-gray-50 text-left text-gray-500">
-          <tr>
-            <th class="px-3 py-2 font-medium">ID</th>
-            <th class="px-3 py-2 font-medium">用户名</th>
-            <th class="px-3 py-2 font-medium">显示名</th>
-            <th class="px-3 py-2 font-medium">邮箱</th>
-            <th class="px-3 py-2 font-medium">角色</th>
-            <th class="px-3 py-2 font-medium">额度</th>
-            <th class="px-3 py-2 font-medium">分组</th>
-            <th class="px-3 py-2 font-medium">状态</th>
-            <th class="px-3 py-2 font-medium">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="loading">
-            <td colspan="9" class="px-3 py-8 text-center text-gray-500">加载中</td>
-          </tr>
-          <tr v-for="user in users" v-else :key="user.id" class="border-t border-gray-100">
-            <td class="px-3 py-2">{{ user.id }}</td>
-            <td class="px-3 py-2 font-medium">{{ user.username }}</td>
-            <td class="px-3 py-2">{{ user.display_name || '-' }}</td>
-            <td class="px-3 py-2">{{ user.email || '-' }}</td>
-            <td class="px-3 py-2">
-              <UBadge :color="user.role === 2 ? 'error' : user.role === 1 ? 'warning' : 'neutral'">
-                {{ roleLabel(user.role) }}
-              </UBadge>
-            </td>
-            <td class="px-3 py-2">{{ (user.quota / quotaUnit).toFixed(2) }}</td>
-            <td class="px-3 py-2">{{ user.group_id || '-' }}</td>
-            <td class="px-3 py-2">
-              <UBadge :color="user.status === 1 ? 'success' : 'error'">
-                {{ user.status === 1 ? '启用' : '禁用' }}
-              </UBadge>
-            </td>
-            <td class="px-3 py-2">
-              <div class="flex gap-1 flex-wrap">
-                <UButton variant="ghost" size="xs" @click="startEdit(user)">编辑</UButton>
-                <UButton variant="ghost" size="xs" @click="startQuota(user)">额度</UButton>
-                <UButton variant="ghost" size="xs" color="error" @click="handleDelete(user)">删除</UButton>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="!loading && users.length === 0">
-            <td colspan="9" class="px-3 py-8 text-center text-gray-500">暂无用户</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <div class="flex justify-center mt-4">
-      <UPagination v-model:page="page" :total="total" :page-size="pageSize" />
-    </div>
-
-    <UModal v-model:open="showCreate" title="创建用户">
-      <template #body>
-        <form class="space-y-4" @submit.prevent="handleCreate">
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <UFormField label="用户名" required>
-              <UInput v-model="createForm.username" />
-            </UFormField>
-            <UFormField label="密码" required>
-              <UInput v-model="createForm.password" type="password" />
-            </UFormField>
-            <UFormField label="显示名称">
-              <UInput v-model="createForm.display_name" />
-            </UFormField>
-            <UFormField label="邮箱">
-              <UInput v-model="createForm.email" type="email" />
-            </UFormField>
-            <UFormField label="角色">
-              <USelect v-model="createForm.role" :items="roleItems" />
-            </UFormField>
-            <UFormField label="分组 ID">
-              <UInput v-model="createGroupText" placeholder="留空为默认分组" />
-            </UFormField>
-            <UFormField label="额度">
-              <UInput v-model="createQuotaText" type="number" min="0" step="0.01" />
-            </UFormField>
-          </div>
-          <UButton type="submit" block :loading="createLoading">创建</UButton>
-        </form>
+    <RxDataTable
+      v-model:page="page"
+      :columns="columns"
+      :rows="users"
+      :state="listState"
+      :total="total"
+      :page-size="pageSize"
+      @retry="fetchUsers"
+    >
+      <template #empty>
+        <RxEmptyState
+          icon="i-lucide-users"
+          title="没有匹配的用户"
+          description="调整筛选条件，或创建一个新用户并为其分配额度和分组。"
+          :action="{ label: '创建用户', icon: 'i-lucide-plus' }"
+          @action="showCreate = true"
+        />
       </template>
-    </UModal>
 
-    <UModal v-model:open="showEdit" title="编辑用户">
-      <template #body>
-        <form v-if="editUser" class="space-y-4" @submit.prevent="handleEdit">
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <UFormField label="显示名称">
-              <UInput v-model="editForm.display_name" />
-            </UFormField>
-            <UFormField label="邮箱">
-              <UInput v-model="editForm.email" type="email" />
-            </UFormField>
-            <UFormField label="分组 ID">
-              <UInput v-model="editGroupText" placeholder="留空清除分组" />
-            </UFormField>
-            <UFormField label="状态">
-              <USelect v-model="editForm.status" :items="statusItems" />
-            </UFormField>
-          </div>
-          <UButton type="submit" block :loading="editLoading">保存</UButton>
-        </form>
-      </template>
-    </UModal>
-
-    <UModal v-model:open="showQuota" title="调整额度">
-      <template #body>
-        <form v-if="quotaUser" class="space-y-4" @submit.prevent="handleQuota">
-          <p class="text-sm text-gray-500">
-            {{ quotaUser.username }} 当前额度: {{ (quotaUser.quota / quotaUnit).toFixed(2) }}
+      <template #username-cell="{ row }">
+        <div>
+          <p class="font-medium">{{ row.original.username }}</p>
+          <p v-if="row.original.display_name" class="text-xs text-muted">
+            {{ row.original.display_name }}
           </p>
-          <UFormField label="新额度" required>
-            <UInput v-model="quotaText" type="number" min="0" step="0.01" />
-          </UFormField>
-          <UButton type="submit" block :loading="quotaLoading">保存</UButton>
-        </form>
+          <p v-if="row.original.email" class="text-xs text-dimmed">{{ row.original.email }}</p>
+        </div>
       </template>
-    </UModal>
+
+      <template #role-cell="{ row }">
+        <UBadge
+          :color="row.original.role === 2 ? 'error' : row.original.role === 1 ? 'warning' : 'neutral'"
+          variant="subtle"
+        >
+          {{ roleLabel(row.original.role) }}
+        </UBadge>
+      </template>
+
+      <template #quota-cell="{ row }">
+        <span class="tabular-nums">{{ formatQuota(row.original.quota) }}</span>
+      </template>
+
+      <template #group-cell="{ row }">
+        <span class="text-sm">{{ groupLabel(row.original.group_id) }}</span>
+      </template>
+
+      <template #status-cell="{ row }">
+        <UBadge :color="row.original.status === 1 ? 'success' : 'error'" variant="subtle">
+          {{ row.original.status === 1 ? '启用' : '禁用' }}
+        </UBadge>
+      </template>
+
+      <template #actions-cell="{ row }">
+        <div class="flex flex-wrap gap-1">
+          <UButton size="xs" color="neutral" variant="ghost" @click="startEdit(row.original)">编辑</UButton>
+          <UButton size="xs" color="neutral" variant="ghost" @click="startQuota(row.original)">额度</UButton>
+          <!-- 普通管理员不能删除管理员和超管（§5.2 权限边界） -->
+          <UButton
+            v-if="canManage(row.original)"
+            size="xs"
+            color="error"
+            variant="ghost"
+            @click="handleDelete(row.original)"
+          >
+            删除
+          </UButton>
+        </div>
+      </template>
+    </RxDataTable>
+
+    <RxFormModal
+      v-model:open="showCreate"
+      title="创建用户"
+      submit-label="创建"
+      :loading="createLoading"
+      width="max-w-2xl"
+      @submit="handleCreate"
+    >
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <UFormField label="用户名" required>
+          <UInput v-model="createForm.username" autocomplete="off" />
+        </UFormField>
+        <UFormField label="密码" required>
+          <UInput v-model="createForm.password" type="password" autocomplete="new-password" />
+        </UFormField>
+        <UFormField label="显示名称">
+          <UInput v-model="createForm.display_name" />
+        </UFormField>
+        <UFormField label="邮箱">
+          <UInput v-model="createForm.email" type="email" />
+        </UFormField>
+        <UFormField label="角色">
+          <USelect v-model="createForm.role" :items="roleItems" />
+        </UFormField>
+        <UFormField label="分组">
+          <USelect v-model="createGroupText" :items="groupItems" placeholder="默认分组（无）" />
+        </UFormField>
+        <UFormField label="初始额度" class="md:col-span-2">
+          <UInput v-model="createQuotaText" type="number" min="0" step="0.01" />
+        </UFormField>
+      </div>
+    </RxFormModal>
+
+    <RxFormModal
+      v-model:open="showEdit"
+      title="编辑用户"
+      :loading="editLoading"
+      width="max-w-2xl"
+      @submit="handleEdit"
+    >
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <UFormField label="显示名称">
+          <UInput v-model="editForm.display_name" />
+        </UFormField>
+        <UFormField label="邮箱">
+          <UInput v-model="editForm.email" type="email" />
+        </UFormField>
+        <UFormField label="分组">
+          <USelect v-model="editGroupText" :items="groupItems" placeholder="默认分组（无）" />
+        </UFormField>
+        <UFormField label="状态">
+          <USelect v-model="editForm.status" :items="statusItems" />
+        </UFormField>
+      </div>
+    </RxFormModal>
+
+    <RxFormModal
+      v-model:open="showQuota"
+      title="调整额度"
+      :loading="quotaLoading"
+      @submit="handleQuota"
+    >
+      <p v-if="quotaUser" class="text-sm text-muted">
+        {{ quotaUser.username }} 当前额度：{{ formatQuota(quotaUser.quota) }}
+      </p>
+      <UFormField label="新额度" required help="这是设置为绝对值，不是增减。调整会写入额度流水。">
+        <UInput v-model="quotaText" type="number" min="0" step="0.01" />
+      </UFormField>
+    </RxFormModal>
   </div>
 </template>

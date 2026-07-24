@@ -1,23 +1,45 @@
 <script setup lang="ts">
-import type { ApiResponse, TokenInfo, CreateTokenRequest, UpdateTokenRequest, PaginatedResponse } from '~/types/api'
+import type { ApiResponse, TokenInfo, CreateTokenResponse } from '~/types/api'
+import { usePaginatedList } from '~/composables/usePaginatedList'
+import { useConfirm } from '~/composables/useConfirm'
+import { formatQuota, formatQuotaFine } from '~/utils/quota'
+import { formatDateTime, formatRelativeTime } from '~/composables/useFormat'
 
 definePageMeta({
   layout: 'dashboard',
   middleware: ['setup', 'auth'],
-  title: 'API 令牌'
+  title: 'API 令牌',
+  section: 'mine',
+  level: 'L0'
 })
 
-const { apiGet, apiPost, apiPut, apiDelete } = useApi()
+const { apiPost, apiPut, apiDelete } = useApi()
+const { confirm } = useConfirm()
 const toast = useToast()
 
-const tokens = ref<TokenInfo[]>([])
-const total = ref(0)
-const page = ref(1)
-const pageSize = 20
-const loading = ref(false)
+const list = usePaginatedList<TokenInfo>({ url: '/v0/user/token', syncQuery: false })
+const { items, page, pageSize, total, state, error, refresh } = list
+
+/** 表单里字段都有具体初值；expired_at 的 null 表示「永不过期」。 */
+interface CreateTokenForm {
+  name: string
+  quota_limit: number
+  unlimited: boolean
+  leak_risk_enabled: boolean
+  expired_at: number | null
+}
+
+interface EditTokenForm {
+  name?: string
+  status?: number
+  quota_limit?: number
+  unlimited?: boolean
+  leak_risk_enabled?: boolean
+  expired_at?: number | null
+}
 
 const showCreate = ref(false)
-const createForm = reactive<CreateTokenRequest>({
+const createForm = reactive<CreateTokenForm>({
   name: '',
   quota_limit: -1,
   unlimited: true,
@@ -25,10 +47,13 @@ const createForm = reactive<CreateTokenRequest>({
   expired_at: null
 })
 const createLoading = ref(false)
+
+/** 明文只在这里出现一次，交给 RxSecretRevealDialog 管理生命周期。 */
 const newTokenKey = ref<string | null>(null)
+const showReveal = ref(false)
 
 const editingToken = ref<TokenInfo | null>(null)
-const editForm = reactive<UpdateTokenRequest>({
+const editForm = reactive<EditTokenForm>({
   name: undefined,
   status: undefined,
   quota_limit: undefined,
@@ -44,40 +69,130 @@ const showEdit = computed({
   }
 })
 
-async function fetchTokens() {
-  loading.value = true
-  try {
-    const res = await apiGet<PaginatedResponse<TokenInfo>>(`/v0/user/token?page=${page.value}&page_size=${pageSize}`)
-    tokens.value = res.data?.data || []
-    total.value = res.data?.total || 0
-  } catch {
-    // handled
-  } finally {
-    loading.value = false
-  }
-}
+const columns = [
+  { key: 'name', label: '名称' },
+  { key: 'status', label: '状态' },
+  { key: 'quota', label: '额度（剩余/已用）' },
+  { key: 'last_used', label: '最近使用' },
+  { key: 'expired_at', label: '过期时间' },
+  { key: 'actions', label: '操作' }
+]
 
 async function handleCreate() {
-  if (!createForm.name) {
+  if (!createForm.name.trim()) {
     toast.add({ title: '提示', description: '请输入令牌名称', color: 'warning' })
     return
   }
   createLoading.value = true
   try {
-    const res = await apiPost<ApiResponse<TokenInfo>>('/v0/user/token', createForm)
-    if (res.data) {
-      if (res.data.key) {
-        newTokenKey.value = res.data.key
-      }
-      toast.add({ title: '成功', description: '令牌已创建', color: 'success' })
-      showCreate.value = false
-      createForm.name = ''
-      await fetchTokens()
+    // 只有创建/轮换的响应带 key 明文，列表接口的 Token 是没有这个字段的。
+    const res = await apiPost<ApiResponse<CreateTokenResponse>>('/v0/user/token', createForm)
+    showCreate.value = false
+    createForm.name = ''
+    if (res.data?.key) {
+      newTokenKey.value = res.data.key
+      showReveal.value = true
     }
+    await refresh()
   } catch {
-    // handled
+    // useApi 已 toast
   } finally {
     createLoading.value = false
+  }
+}
+
+async function handleRotate(token: TokenInfo) {
+  const ok = await confirm({
+    title: `轮换「${token.name}」？`,
+    description: '会生成新的密钥并立即作废旧密钥。',
+    consequences: [
+      '所有仍在使用旧密钥的服务会立刻收到 invalid_api_key',
+      '新明文同样只展示一次'
+    ],
+    confirmLabel: '轮换密钥',
+    color: 'warning'
+  })
+  if (!ok) return
+  try {
+    const res = await apiPost<ApiResponse<CreateTokenResponse>>(`/v0/user/token/${token.id}/rotate`)
+    if (res.data?.key) {
+      newTokenKey.value = res.data.key
+      showReveal.value = true
+    }
+    await refresh()
+  } catch {
+    // useApi 已 toast
+  }
+}
+
+async function handleDisable(token: TokenInfo) {
+  const ok = await confirm({
+    title: `禁用「${token.name}」？`,
+    description: '禁用后使用该密钥的调用会立即返回 token_forbidden。',
+    confirmLabel: '禁用',
+    color: 'warning'
+  })
+  if (!ok) return
+  await apiPost(`/v0/user/token/${token.id}/disable`)
+  toast.add({ title: '已禁用', description: `${token.name} 已停用`, color: 'success' })
+  await refresh()
+}
+
+async function handleReportLeak(token: TokenInfo) {
+  const ok = await confirm({
+    title: `上报「${token.name}」泄露？`,
+    description: '用于密钥意外提交到代码仓库、日志或截图外泄的情况。',
+    consequences: [
+      '该密钥会被立即吊销',
+      '事件会进入风险视图供管理员追溯',
+      '需要另建或轮换出新密钥才能继续调用'
+    ],
+    confirmLabel: '确认已泄露',
+    color: 'error',
+    requireText: token.name
+  })
+  if (!ok) return
+  await apiPost(`/v0/user/token/${token.id}/report-leak`, { reason: 'user_reported' })
+  toast.add({ title: '已上报', description: '密钥已吊销，请创建新密钥', color: 'success' })
+  await refresh()
+}
+
+async function handleDelete(token: TokenInfo) {
+  const ok = await confirm({
+    title: `删除「${token.name}」？`,
+    description: '删除后无法恢复。',
+    consequences: ['使用该密钥的调用会立即失败'],
+    confirmLabel: '删除',
+    color: 'error'
+  })
+  if (!ok) return
+  await apiDelete(`/v0/user/token/${token.id}`)
+  toast.add({ title: '已删除', description: `${token.name} 已删除`, color: 'success' })
+  await refresh()
+}
+
+function startEdit(token: TokenInfo) {
+  editingToken.value = token
+  editForm.name = token.name
+  editForm.status = token.status
+  editForm.quota_limit = token.unlimited ? 0 : token.quota_limit
+  editForm.unlimited = token.unlimited
+  editForm.leak_risk_enabled = token.leak_risk_enabled
+  editForm.expired_at = undefined
+}
+
+async function handleEdit() {
+  if (!editingToken.value) return
+  editLoading.value = true
+  try {
+    await apiPut(`/v0/user/token/${editingToken.value.id}`, editForm)
+    toast.add({ title: '已保存', description: '令牌已更新', color: 'success' })
+    editingToken.value = null
+    await refresh()
+  } catch {
+    // useApi 已 toast
+  } finally {
+    editLoading.value = false
   }
 }
 
@@ -85,180 +200,158 @@ watch(() => createForm.unlimited, (unlimited) => {
   createForm.quota_limit = unlimited ? -1 : 0
 })
 
-function startEdit(token: TokenInfo) {
-  editingToken.value = token
-  editForm.name = token.name
-  editForm.status = undefined
-  editForm.quota_limit = token.unlimited ? 0 : token.quota_limit
-  editForm.unlimited = token.unlimited
-  editForm.leak_risk_enabled = token.leak_risk_enabled
-  editForm.expired_at = undefined
-}
-
 watch(() => editForm.unlimited, (unlimited) => {
   if (!editingToken.value || unlimited === undefined) return
   editForm.quota_limit = unlimited ? -1 : 0
 })
-
-async function handleEdit() {
-  if (!editingToken.value) return
-  editLoading.value = true
-  try {
-    await apiPut(`/v0/user/token/${editingToken.value.id}`, editForm)
-    toast.add({ title: '成功', description: '令牌已更新', color: 'success' })
-    editingToken.value = null
-    await fetchTokens()
-  } catch {
-    // handled
-  } finally {
-    editLoading.value = false
-  }
-}
-
-async function handleDelete(token: TokenInfo) {
-  if (!confirm('确定删除此令牌？')) return
-  try {
-    await apiDelete(`/v0/user/token/${token.id}`)
-    toast.add({ title: '成功', description: '令牌已删除', color: 'success' })
-    await fetchTokens()
-  } catch {
-    // handled
-  }
-}
-
-async function copyKey() {
-  if (newTokenKey.value) {
-    await navigator.clipboard.writeText(newTokenKey.value)
-    toast.add({ title: '已复制', description: '请妥善保存，此密钥只显示一次', color: 'info' })
-  }
-}
-
-onMounted(() => {
-  fetchTokens()
-})
-
-function formatQuotaValue(value: number) {
-  return (value / 100000000).toFixed(2)
-}
-
-function formatQuota(token: TokenInfo) {
-  return token.unlimited ? '无限' : formatQuotaValue(token.quota_limit)
-}
 </script>
 
 <template>
   <div>
+    <RxPageHeader description="API Key 是调用 /v1 转发接口的唯一凭据；控制台登录用的 JWT 不能用于模型调用。">
+      <template #actions>
+        <UButton icon="i-lucide-plus" @click="showCreate = true">创建令牌</UButton>
+      </template>
+    </RxPageHeader>
 
-    <div class="flex justify-between items-center mb-4">
-      <p class="text-sm text-gray-500">管理 API Key，用于调用 /v1 转发接口</p>
-      <UButton @click="showCreate = true">创建令牌</UButton>
-    </div>
-
-    <div class="overflow-x-auto rounded border border-gray-200">
-      <table class="min-w-full text-sm">
-        <thead class="bg-gray-50 text-left text-gray-500">
-          <tr>
-            <th class="px-3 py-2 font-medium">名称</th>
-            <th class="px-3 py-2 font-medium">状态</th>
-            <th class="px-3 py-2 font-medium">剩余额度</th>
-            <th class="px-3 py-2 font-medium">已用额度</th>
-            <th class="px-3 py-2 font-medium">过期时间</th>
-            <th class="px-3 py-2 font-medium">创建时间</th>
-            <th class="px-3 py-2 font-medium">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="loading">
-            <td colspan="7" class="px-3 py-8 text-center text-gray-500">加载中</td>
-          </tr>
-          <tr v-for="token in tokens" v-else :key="token.id" class="border-t border-gray-100">
-            <td class="px-3 py-2 font-medium">{{ token.name }}</td>
-            <td class="px-3 py-2">
-              <UBadge :color="token.status === 1 ? 'success' : 'error'">
-                {{ token.status === 1 ? '启用' : '禁用' }}
-              </UBadge>
-            </td>
-            <td class="px-3 py-2">{{ formatQuota(token) }}</td>
-            <td class="px-3 py-2">{{ formatQuotaValue(token.quota_used) }}</td>
-            <td class="px-3 py-2">{{ token.expired_at ? new Date(token.expired_at).toLocaleString() : '永不过期' }}</td>
-            <td class="px-3 py-2">{{ new Date(token.created_at).toLocaleString() }}</td>
-            <td class="px-3 py-2">
-              <div class="flex gap-2">
-                <UButton variant="ghost" size="xs" @click="startEdit(token)">编辑</UButton>
-                <UButton variant="ghost" size="xs" color="error" @click="handleDelete(token)">删除</UButton>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="!loading && tokens.length === 0">
-            <td colspan="7" class="px-3 py-8 text-center text-gray-500">暂无令牌</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
-
-    <!-- Create Modal -->
-    <UModal v-model:open="showCreate" title="创建 API 令牌">
-      <template #body>
-        <form class="space-y-4" @submit.prevent="handleCreate">
-          <UFormField label="名称" required>
-            <UInput v-model="createForm.name" placeholder="令牌名称" />
-          </UFormField>
-          <UFormField label="额度">
-            <div class="flex items-center gap-3">
-              <UCheckbox v-model="createForm.unlimited" label="无限额度" />
-            </div>
-          </UFormField>
-          <UFormField v-if="!createForm.unlimited" label="剩余额度">
-            <UInput v-model.number="createForm.quota_limit" type="number" placeholder="0 表示无可用预算" />
-          </UFormField>
-          <UFormField label="泄露风控">
-            <UCheckbox v-model="createForm.leak_risk_enabled" label="自动禁用疑似泄露 Key" />
-          </UFormField>
-          <UButton type="submit" block :loading="createLoading">创建</UButton>
-        </form>
-
-        <div v-if="newTokenKey" class="mt-4 p-4 bg-green-50 dark:bg-green-950 rounded-lg">
-          <p class="font-semibold text-green-700 dark:text-green-300 mb-2">令牌已创建，请保存密钥：</p>
-          <div class="flex items-center gap-2">
-            <code class="flex-1 bg-white dark:bg-gray-800 p-2 rounded text-xs break-all">{{ newTokenKey }}</code>
-            <UButton icon="i-lucide-copy" variant="ghost" size="xs" @click="copyKey" />
-          </div>
-          <p class="text-xs text-red-500 mt-2">此密钥仅在当前页面显示一次，请立即复制保存。</p>
+    <RxDataTable
+      v-model:page="page"
+      :columns="columns"
+      :rows="items"
+      :state="state"
+      :error="error"
+      :total="total"
+      :page-size="pageSize"
+      empty="noToken"
+      @retry="refresh"
+    >
+      <template #name-cell="{ row }">
+        <div>
+          <p class="font-medium">{{ row.original.name }}</p>
+          <RxSecretMasked present class="mt-0.5" />
         </div>
       </template>
-    </UModal>
 
-    <!-- Edit Modal -->
-    <UModal v-model:open="showEdit" title="编辑令牌">
-      <template #body>
-        <form v-if="editingToken" class="space-y-4" @submit.prevent="handleEdit">
-          <UFormField label="名称">
-            <UInput v-model="editForm.name" />
-          </UFormField>
-          <UFormField label="状态">
-            <USelect
-              v-model="editForm.status"
-              :items="[
-                { label: '启用', value: 1 },
-                { label: '禁用', value: 0 }
-              ]"
-              placeholder="不修改"
-            />
-          </UFormField>
-          <UFormField label="额度">
-            <div class="flex items-center gap-3">
-              <UCheckbox v-model="editForm.unlimited" label="无限额度" />
-            </div>
-          </UFormField>
-          <UFormField v-if="!editForm.unlimited" label="剩余额度">
-            <UInput v-model.number="editForm.quota_limit" type="number" placeholder="0 表示无可用预算" />
-          </UFormField>
-          <UFormField label="泄露风控">
-            <UCheckbox v-model="editForm.leak_risk_enabled" label="自动禁用疑似泄露 Key" />
-          </UFormField>
-          <UButton type="submit" block :loading="editLoading">保存</UButton>
-        </form>
+      <template #status-cell="{ row }">
+        <div class="flex flex-col gap-1">
+          <UBadge :color="row.original.status === 1 ? 'success' : 'error'" variant="subtle" class="w-fit">
+            {{ row.original.status === 1 ? '启用' : '禁用' }}
+          </UBadge>
+          <span v-if="row.original.revoked_reason" class="text-xs text-error">
+            {{ row.original.revoked_reason }}
+          </span>
+        </div>
       </template>
-    </UModal>
+
+      <template #quota-cell="{ row }">
+        <span class="tabular-nums text-sm">
+          {{ row.original.unlimited ? '无限' : formatQuota(row.original.quota_limit) }}
+          <span class="text-dimmed"> / </span>
+          {{ formatQuotaFine(row.original.quota_used) }}
+        </span>
+      </template>
+
+      <template #last_used-cell="{ row }">
+        <div class="text-xs">
+          <p>{{ row.original.last_used_at ? formatRelativeTime(row.original.last_used_at) : '从未使用' }}</p>
+          <p v-if="row.original.last_model" class="text-muted font-mono">{{ row.original.last_model }}</p>
+          <RxErrorHint v-if="row.original.last_error_code" compact :code="row.original.last_error_code" />
+        </div>
+      </template>
+
+      <template #expired_at-cell="{ row }">
+        <span class="text-sm whitespace-nowrap">
+          {{ row.original.expired_at ? formatDateTime(row.original.expired_at) : '永不过期' }}
+        </span>
+      </template>
+
+      <template #actions-cell="{ row }">
+        <div class="flex flex-wrap gap-1">
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            :to="`/dashboard/tokens/${row.original.id}`"
+          >
+            详情
+          </UButton>
+          <UButton size="xs" color="neutral" variant="ghost" @click="startEdit(row.original)">编辑</UButton>
+          <UButton size="xs" color="neutral" variant="ghost" @click="handleRotate(row.original)">轮换</UButton>
+          <UButton
+            v-if="row.original.status === 1"
+            size="xs"
+            color="warning"
+            variant="ghost"
+            @click="handleDisable(row.original)"
+          >
+            禁用
+          </UButton>
+          <UButton size="xs" color="error" variant="ghost" @click="handleReportLeak(row.original)">
+            上报泄露
+          </UButton>
+          <UButton size="xs" color="error" variant="ghost" @click="handleDelete(row.original)">删除</UButton>
+        </div>
+      </template>
+    </RxDataTable>
+
+    <RxFormModal
+      v-model:open="showCreate"
+      title="创建 API 令牌"
+      submit-label="创建"
+      :loading="createLoading"
+      @submit="handleCreate"
+    >
+      <UFormField label="名称" required>
+        <UInput v-model="createForm.name" placeholder="例如 生产环境" />
+      </UFormField>
+      <UFormField label="剩余可消耗额度">
+        <RxQuotaInput
+          v-model="createForm.quota_limit"
+          v-model:unlimited="createForm.unlimited"
+          allow-unlimited
+        />
+        <template #help>
+          创建有限额度的 Key 不会扣除账户余额，只设置这把 Key 的可消耗上限；实际消费仍以账户余额为准。
+        </template>
+      </UFormField>
+      <UFormField label="泄露风控">
+        <UCheckbox v-model="createForm.leak_risk_enabled" label="自动禁用疑似泄露的 Key" />
+      </UFormField>
+    </RxFormModal>
+
+    <RxFormModal
+      v-model:open="showEdit"
+      title="编辑令牌"
+      :loading="editLoading"
+      @submit="handleEdit"
+    >
+      <UFormField label="名称">
+        <UInput v-model="editForm.name" />
+      </UFormField>
+      <UFormField label="状态">
+        <USelect
+          v-model="editForm.status"
+          :items="[{ label: '启用', value: 1 }, { label: '禁用', value: 0 }]"
+          placeholder="不修改"
+        />
+      </UFormField>
+      <UFormField label="剩余可消耗额度">
+        <RxQuotaInput
+          v-model="editForm.quota_limit"
+          v-model:unlimited="editForm.unlimited"
+          allow-unlimited
+        />
+      </UFormField>
+      <UFormField label="泄露风控">
+        <UCheckbox v-model="editForm.leak_risk_enabled" label="自动禁用疑似泄露的 Key" />
+      </UFormField>
+    </RxFormModal>
+
+    <!-- 明文只展示这一次，关闭后不可再查看 -->
+    <RxSecretRevealDialog
+      v-model:open="showReveal"
+      :secret="newTokenKey"
+      @close="newTokenKey = null"
+    />
   </div>
 </template>

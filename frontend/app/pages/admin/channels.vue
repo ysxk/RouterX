@@ -1,14 +1,32 @@
 <script setup lang="ts">
-import type { ApiResponse, ChannelInfo, CreateChannelRequest, FetchChannelModelsResult, PaginatedResponse, TestChannelResult, UpdateChannelRequest } from '~/types/api'
+import type { FormOf, ApiResponse, ChannelInfo, CreateChannelRequest, FetchChannelModelsResult, PaginatedResponse, TestChannelResult, UpdateChannelRequest } from '~/types/api'
+import { useConfirm } from '~/composables/useConfirm'
 
 definePageMeta({
   layout: 'dashboard',
   middleware: ['setup', 'auth', 'admin'],
-  title: '通道管理'
+  title: '通道管理',
+  section: 'manage',
+  level: 'L1'
 })
 
 const { apiGet, apiPost, apiPut, apiPatch, apiDelete } = useApi()
+const { confirm } = useConfirm()
 const toast = useToast()
+
+const columns = [
+  { key: 'name', label: '通道' },
+  { key: 'models', label: '支持模型' },
+  { key: 'secret', label: '密钥 / Base URL' },
+  { key: 'health', label: '健康状态' },
+  { key: 'routing', label: '路由' },
+  { key: 'actions', label: '操作' }
+]
+
+const listState = computed<'loading' | 'ready' | 'empty'>(() => {
+  if (loading.value && channels.value.length === 0) return 'loading'
+  return channels.value.length ? 'ready' : 'empty'
+})
 
 const channels = ref<ChannelInfo[]>([])
 const total = ref(0)
@@ -17,7 +35,7 @@ const pageSize = 20
 const loading = ref(false)
 
 const showCreate = ref(false)
-const createForm = reactive<CreateChannelRequest>({
+const createForm = reactive<FormOf<CreateChannelRequest>>({
   idx: 0,
   type: 1,
   name: '',
@@ -43,7 +61,7 @@ const createOptionsText = ref('{}')
 const createLoading = ref(false)
 
 const editChannel = ref<ChannelInfo | null>(null)
-const editForm = reactive<UpdateChannelRequest>({})
+const editForm = reactive<FormOf<UpdateChannelRequest>>({})
 const editBaseURLsText = ref('')
 const editAPIKeysText = ref('')
 const editUpstreamsText = ref('')
@@ -96,6 +114,13 @@ const keySelectionItems = [
   { label: '轮询', value: 'round_robin' },
   { label: '随机', value: 'random' },
 ]
+
+type KeySelectionMode = 'round_robin' | 'random'
+
+/** 通道详情里 key_selection_mode 是自由字符串，写回请求前收窄成受支持的取值。 */
+function toKeySelectionMode(value: string | undefined): KeySelectionMode | undefined {
+  return value === 'round_robin' || value === 'random' ? value : undefined
+}
 
 const channelTypeLabels: Record<number, string> = Object.fromEntries(channelTypeItems.map(item => [item.value, item.label]))
 
@@ -184,21 +209,35 @@ async function handleToggle(channel: ChannelInfo) {
 }
 
 async function handleDelete(channel: ChannelInfo) {
-  if (!confirm(`确定完全删除通道 "${channel.name}"？`)) return
+  const ok = await confirm({
+    title: `删除通道「${channel.name}」？`,
+    description: '删除后该通道的密钥和配置都会丢失。',
+    consequences: [
+      '只由这个通道承接的模型会开始返回 no_available_channel',
+      '上游密钥无法找回，需要重新配置',
+      '如果只是临时下线，用「禁用」而不是删除'
+    ],
+    confirmLabel: '删除',
+    color: 'error',
+    requireText: channel.name
+  })
+  if (!ok) return
   await apiDelete(`/v0/admin/channel/${channel.id}`)
-  toast.add({ title: '成功', description: '通道已删除', color: 'success' })
+  toast.add({ title: '已删除', description: `${channel.name} 已删除`, color: 'success' })
   await fetchChannels()
 }
 
 function startEdit(ch: ChannelInfo) {
   editChannel.value = ch
-  Object.keys(editForm).forEach((key) => delete editForm[key as keyof UpdateChannelRequest])
+  for (const key of Object.keys(editForm) as Array<keyof UpdateChannelRequest>) {
+    editForm[key] = undefined
+  }
   editForm.idx = ch.idx
   editForm.type = ch.type
   editForm.name = ch.name
   editForm.models = ch.models
   editForm.base_url = ch.base_url
-  editForm.key_selection_mode = ch.key_selection_mode
+  editForm.key_selection_mode = toKeySelectionMode(ch.key_selection_mode)
   editForm.group = ch.group
   editForm.priority = ch.priority
   editForm.weight = ch.weight
@@ -295,7 +334,9 @@ function parseUpstreams(value: string) {
 }
 
 function hasAnyKey(payload: CreateChannelRequest) {
-  return !!payload.api_key.trim() || payload.api_keys.length > 0 || payload.upstreams.some(item => item.api_key.trim())
+  return !!payload.api_key?.trim()
+    || (payload.api_keys?.length ?? 0) > 0
+    || (payload.upstreams ?? []).some(item => item.api_key?.trim())
 }
 
 onMounted(() => fetchChannels())
@@ -304,217 +345,286 @@ watch(page, () => fetchChannels())
 
 <template>
   <div>
-    <div class="flex justify-between items-center mb-4">
-      <p class="text-sm text-gray-500">管理上游模型通道</p>
-      <UButton @click="showCreate = true">创建通道</UButton>
-    </div>
+    <RxPageHeader description="通道是模型调用的上游出口。小白模式只需要单个 Base URL 加单个 API Key；多 Key、多 Base URL 和 upstreams 绑定在「高级配置」里。">
+      <template #actions>
+        <UButton icon="i-lucide-plus" @click="showCreate = true">添加通道</UButton>
+      </template>
+    </RxPageHeader>
 
-    <div class="overflow-x-auto rounded border border-gray-200">
-      <table class="min-w-full text-sm">
-        <thead class="bg-gray-50 text-left text-gray-500">
-          <tr>
-            <th class="px-3 py-2 font-medium">排序</th>
-            <th class="px-3 py-2 font-medium">类型</th>
-            <th class="px-3 py-2 font-medium">名称</th>
-            <th class="px-3 py-2 font-medium">模型</th>
-            <th class="px-3 py-2 font-medium">分组</th>
-            <th class="px-3 py-2 font-medium">Key</th>
-            <th class="px-3 py-2 font-medium">优先级</th>
-            <th class="px-3 py-2 font-medium">权重</th>
-            <th class="px-3 py-2 font-medium">状态</th>
-            <th class="px-3 py-2 font-medium">操作</th>
-          </tr>
-        </thead>
-        <tbody>
-          <tr v-if="loading">
-            <td colspan="10" class="px-3 py-8 text-center text-gray-500">加载中</td>
-          </tr>
-          <tr v-for="channel in channels" v-else :key="channel.id" class="border-t border-gray-100">
-            <td class="px-3 py-2">{{ channel.idx }}</td>
-            <td class="px-3 py-2">{{ channelTypeLabels[channel.type] || `类型 ${channel.type}` }}</td>
-            <td class="px-3 py-2 font-medium">{{ channel.name }}</td>
-            <td class="px-3 py-2 max-w-64">
-              <span class="line-clamp-2">{{ channel.models }}</span>
-            </td>
-            <td class="px-3 py-2">{{ channel.group || '-' }}</td>
-            <td class="px-3 py-2">{{ channel.api_key_count }}</td>
-            <td class="px-3 py-2">{{ channel.priority }}</td>
-            <td class="px-3 py-2">{{ channel.weight }}</td>
-            <td class="px-3 py-2">
-              <UBadge :color="channel.status === 1 ? 'success' : channel.status === 2 ? 'warning' : 'error'">
-                {{ channel.status === 1 ? '启用' : channel.status === 2 ? '维护' : '禁用' }}
-              </UBadge>
-            </td>
-            <td class="px-3 py-2">
-              <div class="flex gap-1 flex-wrap">
-                <UButton variant="ghost" size="xs" @click="startEdit(channel)">编辑</UButton>
-                <UButton variant="ghost" size="xs" :loading="testingId === channel.id" @click="handleTest(channel)">测试</UButton>
-                <UButton variant="ghost" size="xs" :loading="fetchingModelsId === channel.id" @click="handleFetchModels(channel)">模型</UButton>
-                <UButton variant="ghost" size="xs" @click="handleToggle(channel)">{{ channel.status === 1 ? '禁用' : '启用' }}</UButton>
-                <UButton variant="ghost" size="xs" color="error" @click="handleDelete(channel)">删除</UButton>
-              </div>
-            </td>
-          </tr>
-          <tr v-if="!loading && channels.length === 0">
-            <td colspan="10" class="px-3 py-8 text-center text-gray-500">暂无通道</td>
-          </tr>
-        </tbody>
-      </table>
-    </div>
+    <RxDataTable
+      v-model:page="page"
+      :columns="columns"
+      :rows="channels"
+      :state="listState"
+      :total="total"
+      :page-size="pageSize"
+      @retry="fetchChannels"
+    >
+      <template #empty>
+        <RxEmptyState
+          icon="i-lucide-network"
+          title="还没有上游通道"
+          description="至少需要一个启用的通道，模型调用才能找到可用上游。小白模式只要填 Base URL 和 API Key。"
+          :action="{ label: '添加首个通道', icon: 'i-lucide-plus' }"
+          @action="showCreate = true"
+        />
+      </template>
 
-    <div class="flex justify-center mt-4">
-      <UPagination v-model:page="page" :total="total" :page-size="pageSize" />
-    </div>
-
-    <UModal v-model:open="showTestResult" title="测试结果">
-      <template #body>
-        <div v-if="testResult" class="space-y-3">
-          <div class="flex items-center gap-2">
-            <UIcon :name="testResult.success ? 'i-lucide-circle-check' : 'i-lucide-circle-x'"
-                   :class="testResult.success ? 'text-green-500' : 'text-red-500'" class="size-6" />
-            <span class="font-semibold">{{ testResult.success ? '连接成功' : '连接失败' }}</span>
-          </div>
-          <p>响应时间: {{ testResult.response_ms }}ms</p>
-          <p v-if="testResult.model_count !== undefined">模型数量: {{ testResult.model_count }}</p>
-          <p v-if="testResult.error" class="text-red-500">{{ testResult.error }}</p>
+      <template #name-cell="{ row }">
+        <div>
+          <p class="font-medium">{{ row.original.name }}</p>
+          <p class="text-xs text-muted">
+            {{ channelTypeLabels[row.original.type] ?? `type ${row.original.type}` }}
+            <span v-if="row.original.group" class="ml-1">· 分组 {{ row.original.group }}</span>
+          </p>
         </div>
       </template>
-    </UModal>
 
-    <UModal v-model:open="showFetchedModels" title="上游模型">
-      <template #body>
-        <div v-if="fetchedModels" class="space-y-2">
-          <p class="text-sm text-gray-500">{{ fetchedModels.name }}</p>
-          <div class="max-h-96 overflow-auto rounded border border-gray-200 p-3 text-sm">
-            <p v-for="model in fetchedModels.models" :key="model">{{ model }}</p>
-          </div>
+      <template #models-cell="{ row }">
+        <p class="text-xs font-mono max-w-xs truncate" :title="row.original.models">
+          {{ row.original.models || '未配置' }}
+        </p>
+        <p v-if="row.original.model_rewrites && Object.keys(row.original.model_rewrites).length" class="text-xs text-muted">
+          含 {{ Object.keys(row.original.model_rewrites).length }} 条模型重写
+        </p>
+      </template>
+
+      <template #secret-cell="{ row }">
+        <RxSecretMasked :count="row.original.api_key_count" />
+        <p v-if="row.original.base_urls?.length" class="text-xs text-muted mt-0.5">
+          {{ row.original.base_urls.length }} 个 Base URL
+        </p>
+        <p v-else-if="row.original.base_url" class="text-xs text-muted mt-0.5 truncate max-w-[14rem]">
+          {{ row.original.base_url }}
+        </p>
+      </template>
+
+      <template #health-cell="{ row }">
+        <RxChannelHealthBadge :channel="row.original" />
+        <p v-if="row.original.response_ms" class="text-xs text-muted mt-0.5">
+          {{ row.original.response_ms }} ms
+        </p>
+      </template>
+
+      <template #routing-cell="{ row }">
+        <span class="text-xs text-muted tabular-nums">
+          优先级 {{ row.original.priority ?? 0 }} · 权重 {{ row.original.weight ?? 0 }}
+        </span>
+      </template>
+
+      <template #actions-cell="{ row }">
+        <div class="flex flex-wrap gap-1">
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            :loading="testingId === row.original.id"
+            @click="handleTest(row.original)"
+          >
+            测试
+          </UButton>
+          <UButton
+            size="xs"
+            color="neutral"
+            variant="ghost"
+            :loading="fetchingModelsId === row.original.id"
+            @click="handleFetchModels(row.original)"
+          >
+            拉取模型
+          </UButton>
+          <UButton size="xs" color="neutral" variant="ghost" @click="startEdit(row.original)">编辑</UButton>
+          <UButton size="xs" color="warning" variant="ghost" @click="handleToggle(row.original)">
+            {{ row.original.status === 1 ? '禁用' : '启用' }}
+          </UButton>
+          <UButton size="xs" color="error" variant="ghost" @click="handleDelete(row.original)">删除</UButton>
         </div>
       </template>
-    </UModal>
+    </RxDataTable>
 
-    <UModal v-model:open="showCreate" title="创建通道">
-      <template #body>
-        <form class="space-y-4" @submit.prevent="handleCreate">
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <UFormField label="排序 idx">
-              <UInput v-model.number="createForm.idx" type="number" />
-            </UFormField>
-            <UFormField label="类型" required>
-              <USelect v-model="createForm.type" :items="channelTypeItems" />
-            </UFormField>
-            <UFormField label="名称" required>
-              <UInput v-model="createForm.name" />
-            </UFormField>
-            <UFormField label="分组">
-              <UInput v-model="createForm.group" placeholder="default" />
-            </UFormField>
-          </div>
+    <!-- 创建：小白模式在前，高级配置折叠 -->
+    <RxFormModal
+      v-model:open="showCreate"
+      title="添加通道"
+      submit-label="创建"
+      :loading="createLoading"
+      width="max-w-2xl"
+      @submit="handleCreate"
+    >
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <UFormField label="通道名称" required>
+          <UInput v-model="createForm.name" placeholder="例如 openai-main" />
+        </UFormField>
+        <UFormField label="Provider 类型" required>
+          <USelect v-model="createForm.type" :items="channelTypeItems" />
+        </UFormField>
+        <UFormField label="Base URL" class="md:col-span-2">
+          <UInput v-model="createForm.base_url" placeholder="https://api.openai.com" />
+        </UFormField>
+        <UFormField label="API Key" required class="md:col-span-2">
+          <UInput v-model="createForm.api_key" type="password" placeholder="上游厂商的密钥" autocomplete="off" />
+          <template #help>保存后不会回显明文，只能替换。</template>
+        </UFormField>
+        <UFormField label="支持模型" required class="md:col-span-2">
+          <UInput v-model="createForm.models" placeholder="gpt-4o-mini,gpt-4o；* 表示全部" />
+          <template #help>逗号分隔；创建后可以用「拉取模型」从上游获取真实列表。</template>
+        </UFormField>
+      </div>
 
-          <UFormField label="模型列表" required>
-            <UInput v-model="createForm.models" placeholder="gpt-4o,gpt-4o-mini 或 *" />
-          </UFormField>
-          <UFormField label="单上游 Base URL">
-            <UInput v-model="createForm.base_url" placeholder="留空使用该类型默认地址" />
-          </UFormField>
-          <UFormField label="多上游 Base URL">
-            <UTextarea v-model="createBaseURLsText" :rows="3" placeholder="每行一个 URL" />
-          </UFormField>
-          <UFormField label="单 API Key">
-            <UInput v-model="createForm.api_key" type="password" />
-          </UFormField>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <UFormField label="多 API Key">
-              <UTextarea v-model="createAPIKeysText" :rows="3" placeholder="每行一个 key" />
-            </UFormField>
-            <UFormField label="Key 选择模式">
-              <USelect v-model="createForm.key_selection_mode" :items="keySelectionItems" />
-            </UFormField>
+      <UCollapsible>
+        <UButton
+          color="neutral"
+          variant="ghost"
+          size="sm"
+          trailing-icon="i-lucide-chevron-down"
+          class="w-full justify-between"
+        >
+          高级配置（多 Key、多 Base URL、模型重写、路由）
+        </UButton>
+        <template #content>
+          <div class="pt-3 space-y-3">
+            <UAlert
+              color="info"
+              variant="subtle"
+              icon="i-lucide-info"
+              description="upstreams 里的 Base URL 和 Key 是绑定关系；外层 api_keys 和 base_urls 是简化能力，两者不会交叉组合。"
+            />
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+              <UFormField label="多个 Base URL">
+                <UTextarea v-model="createBaseURLsText" :rows="3" placeholder="每行一个" />
+              </UFormField>
+              <UFormField label="多个 API Key">
+                <UTextarea v-model="createAPIKeysText" :rows="3" placeholder="每行一个" />
+              </UFormField>
+              <UFormField label="Key 选择策略">
+                <USelect v-model="createForm.key_selection_mode" :items="keySelectionItems" />
+              </UFormField>
+              <UFormField label="通道分组">
+                <UInput v-model="createForm.group" placeholder="留空为默认" />
+              </UFormField>
+              <UFormField label="优先级" help="数值大的先选。">
+                <UInput v-model.number="createForm.priority" type="number" />
+              </UFormField>
+              <UFormField label="权重" help="同优先级内按权重随机。">
+                <UInput v-model.number="createForm.weight" type="number" />
+              </UFormField>
+              <UFormField label="upstreams（JSON 数组）" class="md:col-span-2">
+                <UTextarea v-model="createUpstreamsText" :rows="3" placeholder='[{"base_url":"...","api_key":"..."}]' />
+              </UFormField>
+              <UFormField label="模型重写（JSON 对象）" class="md:col-span-2">
+                <UTextarea v-model="createModelRewritesText" :rows="2" />
+                <template #help>只改传给上游的模型名，不影响账单里的原始请求模型。</template>
+              </UFormField>
+              <UFormField label="provider 参数（JSON 对象）" class="md:col-span-2">
+                <UTextarea v-model="createOptionsText" :rows="2" />
+              </UFormField>
+            </div>
           </div>
-          <UFormField label="上游 URL/Key 键值对">
-            <UTextarea v-model="createUpstreamsText" :rows="3" placeholder="每行: https://api.example.com|sk-..." />
-          </UFormField>
-          <UFormField label="模型名重写 JSON">
-            <UTextarea v-model="createModelRewritesText" :rows="3" placeholder='{"gpt-4o":"claude-sonnet-4-5"}' />
-          </UFormField>
-          <UFormField label="扩展配置 JSON">
-            <UTextarea v-model="createOptionsText" :rows="3" placeholder="{}" />
-          </UFormField>
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <UFormField label="优先级">
-              <UInput v-model.number="createForm.priority" type="number" />
-            </UFormField>
-            <UFormField label="权重">
-              <UInput v-model.number="createForm.weight" type="number" />
-            </UFormField>
-            <UFormField label="状态">
-              <USelect v-model="createForm.status" :items="statusItems" />
-            </UFormField>
-          </div>
-          <UButton type="submit" block :loading="createLoading">创建</UButton>
-        </form>
-      </template>
-    </UModal>
+        </template>
+      </UCollapsible>
+    </RxFormModal>
 
-    <UModal v-model:open="showEdit" title="编辑通道">
-      <template #body>
-        <form v-if="editChannel" class="space-y-4" @submit.prevent="handleEdit">
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <UFormField label="排序 idx">
-              <UInput v-model.number="editForm.idx" type="number" />
-            </UFormField>
-            <UFormField label="类型">
-              <USelect v-model="editForm.type" :items="channelTypeItems" />
-            </UFormField>
-            <UFormField label="名称">
-              <UInput v-model="editForm.name" />
-            </UFormField>
-            <UFormField label="分组">
-              <UInput v-model="editForm.group" />
-            </UFormField>
-          </div>
+    <!-- 编辑 -->
+    <RxFormModal
+      v-model:open="showEdit"
+      title="编辑通道"
+      :loading="editLoading"
+      width="max-w-2xl"
+      @submit="handleEdit"
+    >
+      <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
+        <UFormField label="通道名称">
+          <UInput v-model="editForm.name" />
+        </UFormField>
+        <UFormField label="Provider 类型">
+          <USelect v-model="editForm.type" :items="channelTypeItems" />
+        </UFormField>
+        <UFormField label="Base URL" class="md:col-span-2">
+          <UInput v-model="editForm.base_url" />
+        </UFormField>
+        <UFormField label="支持模型" class="md:col-span-2">
+          <UInput v-model="editForm.models" />
+        </UFormField>
+        <UFormField label="状态">
+          <USelect v-model="editForm.status" :items="statusItems" />
+        </UFormField>
+        <UFormField label="通道分组">
+          <UInput v-model="editForm.group" />
+        </UFormField>
+      </div>
 
-          <UFormField label="模型列表">
-            <UInput v-model="editForm.models" />
-          </UFormField>
-          <UFormField label="单上游 Base URL">
-            <UInput v-model="editForm.base_url" />
-          </UFormField>
-          <UFormField label="多上游 Base URL">
-            <UTextarea v-model="editBaseURLsText" :rows="3" placeholder="每行一个 URL" />
-          </UFormField>
-          <UFormField label="替换单 API Key">
-            <UInput v-model="editForm.api_key" type="password" placeholder="留空表示不修改" />
-          </UFormField>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <UFormField label="替换多 API Key">
-              <UTextarea v-model="editAPIKeysText" :rows="3" placeholder="留空表示不修改" />
+      <UCollapsible>
+        <UButton
+          color="neutral"
+          variant="ghost"
+          size="sm"
+          trailing-icon="i-lucide-chevron-down"
+          class="w-full justify-between"
+        >
+          高级配置
+        </UButton>
+        <template #content>
+          <div class="pt-3 grid grid-cols-1 md:grid-cols-2 gap-3">
+            <UFormField label="多个 Base URL">
+              <UTextarea v-model="editBaseURLsText" :rows="3" placeholder="每行一个" />
             </UFormField>
-            <UFormField label="Key 选择模式">
+            <UFormField label="替换 API Key">
+              <UTextarea v-model="editAPIKeysText" :rows="3" placeholder="留空表示不修改；每行一个" />
+              <template #help>留空即保持原有密钥不变。</template>
+            </UFormField>
+            <UFormField label="Key 选择策略">
               <USelect v-model="editForm.key_selection_mode" :items="keySelectionItems" />
             </UFormField>
-          </div>
-          <UFormField label="替换上游 URL/Key 键值对">
-            <UTextarea v-model="editUpstreamsText" :rows="3" placeholder="留空表示不修改" />
-          </UFormField>
-          <UFormField label="模型名重写 JSON">
-            <UTextarea v-model="editModelRewritesText" :rows="3" />
-          </UFormField>
-          <UFormField label="扩展配置 JSON">
-            <UTextarea v-model="editOptionsText" :rows="3" />
-          </UFormField>
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-3">
             <UFormField label="优先级">
               <UInput v-model.number="editForm.priority" type="number" />
             </UFormField>
             <UFormField label="权重">
               <UInput v-model.number="editForm.weight" type="number" />
             </UFormField>
-            <UFormField label="状态">
-              <USelect v-model="editForm.status" :items="statusItems" />
+            <UFormField label="upstreams（JSON 数组）" class="md:col-span-2">
+              <UTextarea v-model="editUpstreamsText" :rows="3" placeholder="留空表示不修改" />
+            </UFormField>
+            <UFormField label="模型重写（JSON 对象）" class="md:col-span-2">
+              <UTextarea v-model="editModelRewritesText" :rows="2" />
+            </UFormField>
+            <UFormField label="provider 参数（JSON 对象）" class="md:col-span-2">
+              <UTextarea v-model="editOptionsText" :rows="2" />
             </UFormField>
           </div>
-          <UButton type="submit" block :loading="editLoading">保存</UButton>
-        </form>
+        </template>
+      </UCollapsible>
+    </RxFormModal>
+
+    <!-- 测试结果即「添加通道」的成功证据（§1 证据链） -->
+    <UModal v-model:open="showTestResult" title="通道测试结果">
+      <template #body>
+        <div v-if="testResult" class="space-y-3">
+          <RxStateBanner
+            :state="testResult.success ? 'ready' : 'error'"
+            :title="testResult.success ? '连通性正常' : '测试失败'"
+            :description="testResult.success
+              ? '通道能正常访问上游，可以承接模型调用。'
+              : (testResult.error || '上游没有返回可用响应。')"
+          />
+          <RxKeyValueList
+            :items="[
+              { label: '响应耗时', value: testResult.response_ms ? `${testResult.response_ms} ms` : '--' },
+              { label: '可用模型数', value: testResult.model_count ?? '--' }
+            ]"
+          />
+        </div>
+      </template>
+    </UModal>
+
+    <UModal v-model:open="showFetchedModels" :title="`${fetchedModels?.name ?? ''} 的模型列表`">
+      <template #body>
+        <div v-if="fetchedModels" class="space-y-3">
+          <div class="flex items-center justify-between">
+            <p class="text-sm text-muted">共 {{ fetchedModels.models.length }} 个模型</p>
+            <RxCopyButton :value="fetchedModels.models.join(',')" label="复制为逗号分隔" size="xs" variant="outline" />
+          </div>
+          <pre class="text-xs font-mono bg-elevated rounded p-3 max-h-80 overflow-auto">{{ fetchedModels.models.join('\n') }}</pre>
+          <p class="text-xs text-muted">可以直接把上面的列表粘进通道的「支持模型」字段。</p>
+        </div>
       </template>
     </UModal>
   </div>
