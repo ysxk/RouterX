@@ -1,3 +1,36 @@
+/**
+ * 接口类型门面。
+ *
+ * 实体形状来自 `openapi.d.ts`（由 `bun run gen:api` 从 docs/apifox/openapi.yaml 生成）。
+ * 手写类型漂移过一次：BillingInfo 声明了 remaining_quota / used_quota / total_calls，
+ * 而后端只返回 call_count / total_quota / total_tokens，页面因此长期显示 NaN 而编译器不报错。
+ *
+ * 但生成结果不能全盘照收：
+ * 1. spec 没给响应实体标 required，所有字段都是可选的 —— 对 id 这类必然存在的字段用
+ *    WithRequired 收紧，否则每个 :key 和路径参数都要判空。
+ * 2. spec 的枚举描述不可信（role 被写成 1/10/100，实际是 0/1/2），
+ *    所以下面的枚举常量一律对照 Go 源码手写。
+ */
+import type { components } from './openapi'
+
+type Schemas = components['schemas']
+
+/** 把指定字段从可选变必选（保留原本的 null 可能性）。 */
+type WithRequired<T, K extends keyof T> = Omit<T, K> & { [P in K]-?: T[P] }
+
+/**
+ * 表单绑定用的形状：去掉 null。
+ *
+ * spec 给很多可选字段加了 `| null`，而 Nuxt UI 的 v-model 只接受
+ * `string | number | undefined`。表单内部用 undefined 表示「没填」，
+ * 提交时再由后端按缺省处理，语义一致且不用在每个 v-model 上判空。
+ */
+export type FormOf<T> = { [K in keyof T]: Exclude<T[K], null> }
+
+// ---------------------------------------------------------------------------
+// 响应包壳（spec 里是 allOf 组合，生成出来很难用，保持手写）
+// ---------------------------------------------------------------------------
+
 export interface ApiResponse<T = unknown> {
   success: boolean
   message: string
@@ -11,239 +44,184 @@ export interface PaginatedResult<T = unknown> {
   data: T[]
 }
 
-export interface PaginatedResponse<T = unknown> extends ApiResponse<PaginatedResult<T>> {}
+export type PaginatedResponse<T = unknown> = ApiResponse<PaginatedResult<T>>
 
-export interface InitStatus {
-  initialized: boolean
+// ---------------------------------------------------------------------------
+// 初始化与会话
+// ---------------------------------------------------------------------------
+
+export type InitStatus = WithRequired<Schemas['SetupStatus'], 'initialized'>
+export type SetupInitRequest = Schemas['SetupInitRequest']
+/**
+ * spec 把 `credential_type` 标成必填，但 internal/dto/auth.go 的 LoginRequest
+ * 没有 `binding:"required"`，服务端会自己按默认口径处理。以 Go 为准放开。
+ */
+export type LoginRequest = Omit<Schemas['LoginRequest'], 'credential_type'> & {
+  credential_type?: Schemas['LoginRequest']['credential_type']
 }
-
-export interface SetupInitRequest {
-  username: string
-  password: string
-  display_name: string
-  email: string
+/** 登录响应里的 user 用收紧过的 UserBrief，auth store 依赖 id/role/status 一定存在。 */
+export type LoginResponse = Omit<Schemas['LoginResponse'], 'user'> & { user: UserBrief }
+export type LoginCodeRequest = Schemas['LoginCodeRequest']
+export type LoginCodeResponse = Schemas['LoginCodeResponse']
+/** 同上：internal/dto/auth.go 的 register_method 没有 required 约束。 */
+export type RegisterRequest = Omit<Schemas['RegisterRequest'], 'register_method'> & {
+  register_method?: Schemas['RegisterRequest']['register_method']
 }
+export type RegisterCaptchaResponse = Schemas['RegisterCaptchaResponse']
 
-export interface LoginRequest {
-  username: string
-  account?: string
-  password: string
-}
+// ---------------------------------------------------------------------------
+// 用户
+// ---------------------------------------------------------------------------
 
-export interface UserBrief {
-  id: number
-  username: string
-  display_name: string
-  email?: string
-  role: number
-  quota: number
-  status: number
-  group_id?: number | null
-}
+export type UserBrief = WithRequired<Schemas['UserBrief'], 'id' | 'username' | 'role' | 'status' | 'quota'>
+export type UserIdentityBrief = WithRequired<Schemas['UserIdentityBrief'], 'id'>
+export type UserGroupInfo = WithRequired<Schemas['UserGroupInfo'], 'id' | 'name'>
+export type UserModelInfo = Schemas['UserModelInfo']
+export type UserModelListResult = Schemas['UserModelListResult']
 
-export interface LoginResponse {
-  token?: string
-  user: UserBrief
-}
+export type ChangePasswordRequest = Schemas['ChangePasswordRequest']
+export type UpdateSelfRequest = Schemas['UpdateSelfRequest']
+export type CancelSelfRequest = Schemas['CancelSelfRequest']
+export type CreateUserRequest = Schemas['CreateUserRequest']
+export type UpdateUserRequest = Schemas['UpdateUserRequest']
+export type UpdateQuotaRequest = Schemas['UpdateQuotaRequest']
+export type CreateUserGroupRequest = Schemas['CreateUserGroupRequest']
+export type UpdateUserGroupRequest = Schemas['UpdateUserGroupRequest']
 
-export interface RegisterRequest {
-  username: string
-  password: string
-  display_name: string
-  email: string
-}
+// ---------------------------------------------------------------------------
+// API Key（后端实体名是 Token）
+// ---------------------------------------------------------------------------
 
-export interface ChangePasswordRequest {
-  old_password: string
-  new_password: string
-}
+export type TokenInfo = WithRequired<Schemas['Token'], 'id' | 'name' | 'status'>
+export type CreateTokenRequest = Schemas['CreateTokenRequest']
+/** 只有创建和轮换的响应里带 `key` 明文，且只此一次。 */
+export type CreateTokenResponse = Schemas['CreateTokenResponse']
+export type UpdateTokenRequest = Schemas['UpdateTokenRequest']
+export type TokenScope = Schemas['TokenScope']
+export type UpdateTokenScopeRequest = Schemas['UpdateTokenScopeRequest']
+export type TokenUsage = Schemas['TokenUsage']
+export type TokenLeakWindow = Schemas['TokenLeakWindow']
+export type TokenEventWindow = Schemas['TokenEventWindow']
+/** 风险视图没有自己的 id，它嵌套的是完整 Token。 */
+export type TokenRisk = Schemas['TokenRisk']
+export type TokenMetadata = Schemas['TokenMetadata']
+export type ReportTokenLeakRequest = Schemas['ReportTokenLeakRequest']
+export type ReportTokenLeakResponse = Schemas['ReportTokenLeakResponse']
+export type BatchDisableTokensRequest = Schemas['BatchDisableTokensRequest']
+export type BatchDisableTokensResponse = Schemas['BatchDisableTokensResponse']
+export type BatchExpireTokensRequest = Schemas['BatchExpireTokensRequest']
+export type BatchExpireTokensResponse = Schemas['BatchExpireTokensResponse']
 
-export interface UpdateSelfRequest {
-  display_name: string
-  email: string
-}
+// ---------------------------------------------------------------------------
+// 通道
+// ---------------------------------------------------------------------------
 
-export interface CreateUserRequest {
-  username: string
-  password: string
-  display_name: string
-  email: string
-  role: number
-  quota: number
-  group_id?: number | null
-}
+export type ChannelInfo = WithRequired<Schemas['ChannelInfo'], 'id' | 'name' | 'type' | 'status'>
+export type CreateChannelRequest = Schemas['CreateChannelRequest']
+/**
+ * spec 把 type / name / models 标成必填，但 internal/dto/channel.go 的
+ * UpdateChannelRequest 全部是指针字段 —— 它本来就是 patch 语义。以 Go 为准。
+ */
+export type UpdateChannelRequest = Partial<Schemas['UpdateChannelRequest']>
+export type TestChannelResult = Schemas['TestChannelResult']
+export type FetchChannelModelsResult = Schemas['FetchChannelModelsResult']
+export type ChannelUpstreamPublic = Schemas['ChannelUpstreamPublic']
+export type ChannelUpstreamRequest = Schemas['ChannelUpstreamRequest']
 
-export interface UpdateUserRequest {
-  display_name: string
-  email: string
-  role?: number
-  status?: number
-  group_id?: number | null
-}
+/** 通道健康状态 —— 后端已经返回，用于 docs/CONSOLE.md §5.4 的故障状态。 */
+export type ChannelHealthStatus = NonNullable<Schemas['ChannelInfo']['health_status']>
+export type ChannelHealthReason = NonNullable<Schemas['ChannelInfo']['health_reason']>
 
-export interface UpdateQuotaRequest {
-  quota: number
-}
+// ---------------------------------------------------------------------------
+// 日志与看板
+// ---------------------------------------------------------------------------
 
-export interface TokenInfo {
-  id: number
-  user_id: number
-  name: string
-  status: number
-  expired_at?: string | null
-  quota_limit: number
-  quota_used: number
-  unlimited: boolean
-  leak_risk_enabled: boolean
-  created_at: string
-  updated_at: string
-  key?: string
-}
+export type LogEntry = WithRequired<Schemas['Log'], 'id' | 'model' | 'status'>
+export type DashboardStats = Schemas['DashboardStats']
+export type DashboardDependencies = Schemas['DashboardDependencies']
+export type BillingStats = Schemas['BillingStats']
+export type Usage = Schemas['Usage']
 
-export interface CreateTokenRequest {
-  name: string
-  quota_limit: number
-  unlimited: boolean
-  leak_risk_enabled?: boolean
-  expired_at?: number | null
-}
+/** 日志里 usage 的来源口径。 */
+export type UsageSource = NonNullable<Schemas['Log']['usage_source']>
 
-export interface UpdateTokenRequest {
-  name?: string
-  status?: number
-  quota_limit?: number
-  unlimited?: boolean
-  leak_risk_enabled?: boolean
-  expired_at?: number | null
-}
+// ---------------------------------------------------------------------------
+// 额度、充值码与支付
+// ---------------------------------------------------------------------------
 
-export interface ChannelInfo {
-  id: number
-  idx: number
-  type: number
-  name: string
-  models: string
-  base_url: string
-  base_urls?: string[]
-  key_selection_mode: 'round_robin' | 'random'
-  api_key_count: number
-  upstreams?: Array<{ base_url: string; has_api_key: boolean }>
-  model_rewrites?: Record<string, string>
-  group: string
-  upstream_options?: Record<string, unknown>
-  priority: number
-  weight: number
-  status: number
-  response_ms: number
-  balance: number
-  error_count: number
-  created_at: string
-  updated_at: string
-}
+export type QuotaTransactionInfo = WithRequired<Schemas['QuotaTransactionInfo'], 'id'>
+export type RedemCodeInfo = WithRequired<Schemas['RedemCodeInfo'], 'id'>
+export type CreateRedemCodesRequest = Schemas['CreateRedemCodesRequest']
+export type RedeemCodeRequest = Schemas['RedeemCodeRequest']
+export type RedeemCodeResult = Schemas['RedeemCodeResult']
+export type PaymentProductInfo = Schemas['PaymentProductInfo']
+export type PaymentProductAdminInfo = WithRequired<Schemas['PaymentProductAdminInfo'], 'id'>
+export type UpsertPaymentProductRequest = Schemas['UpsertPaymentProductRequest']
+export type PaymentOrderInfo = WithRequired<Schemas['PaymentOrderInfo'], 'order_no'>
+export type CreatePaymentOrderRequest = Schemas['CreatePaymentOrderRequest']
+export type PaymentManualAdjustmentRequest = Schemas['PaymentManualAdjustmentRequest']
+export type PaymentManualAdjustmentResult = Schemas['PaymentManualAdjustmentResult']
 
-export interface CreateChannelRequest {
-  idx: number
-  type: number
-  name: string
-  models: string
-  base_url: string
-  base_urls: string[]
-  api_key: string
-  api_keys: string[]
-  key_selection_mode: 'round_robin' | 'random'
-  upstreams: Array<{ base_url: string; api_key: string }>
-  model_rewrites: Record<string, string>
-  group: string
-  upstream_options: Record<string, unknown>
-  priority: number
-  weight: number
-  status: number
-}
+// ---------------------------------------------------------------------------
+// 价格
+// ---------------------------------------------------------------------------
 
-export interface UpdateChannelRequest {
-  idx?: number
-  type?: number
-  name?: string
-  models?: string
-  base_url?: string
-  base_urls?: string[]
-  api_key?: string
-  api_keys?: string[]
-  key_selection_mode?: 'round_robin' | 'random'
-  upstreams?: Array<{ base_url: string; api_key: string }>
-  model_rewrites?: Record<string, string>
-  group?: string
-  upstream_options?: Record<string, unknown>
-  priority?: number
-  weight?: number
-  status?: number
-}
+export type ModelPriceAdminInfo = WithRequired<Schemas['ModelPriceAdminInfo'], 'id'>
+export type UpsertModelPriceRequest = Schemas['UpsertModelPriceRequest']
+export type ChannelModelPriceAdminInfo = WithRequired<Schemas['ChannelModelPriceAdminInfo'], 'id'>
+export type UpsertChannelModelPriceRequest = Schemas['UpsertChannelModelPriceRequest']
 
-export interface TestChannelResult {
-  success: boolean
-  response_ms: number
-  error?: string
-  model_count?: number
-}
+// ---------------------------------------------------------------------------
+// 审计与告警
+// ---------------------------------------------------------------------------
 
-export interface FetchChannelModelsResult {
-  models: string[]
-}
+export type AdminAuditLogInfo = WithRequired<Schemas['AdminAuditLogInfo'], 'id'>
+export type AlertEventInfo = WithRequired<Schemas['AlertEventInfo'], 'id'>
+export type AlertDeliveryOutboxInfo = WithRequired<Schemas['AlertDeliveryOutboxInfo'], 'id'>
+export type AlertDeliveryReplayResult = Schemas['AlertDeliveryReplayResult']
 
-export interface LogEntry {
-  id: number
-  user_id: number
-  token_id?: number
-  channel_id?: number
-  model: string
-  prompt_tokens: number
-  completion_tokens: number
-  quota_used: number
-  status: number
-  error_msg?: string
-  created_at: string
-}
+// ---------------------------------------------------------------------------
+// 设置与安全
+// ---------------------------------------------------------------------------
 
-export interface DashboardStats {
-  user_count: number
-  channel_count: number
-  token_count: number
-  today_call_count: number
-  today_quota_used: number
-  active_channel_count: number
-}
+/**
+ * 敏感项的 value 是**脱敏后**的（internal/handler/setting_handler.go 的
+ * isSensitiveSetting + common.RedactSecret，形如 `abcd...wxyz` 或 `***`）。
+ * 绝不能把读回来的值原样 PUT 回去，那会用掩码覆盖真实密钥。
+ */
+export type SettingEntry = WithRequired<Schemas['Setting'], 'key' | 'value'>
+export type BatchSetSettingsRequest = Schemas['BatchSetSettingsRequest']
+export type RotateSecretsRequest = Schemas['RotateSecretsRequest']
+export type RotateSecretsResult = Schemas['RotateSecretsResult']
+export type ReadyResponse = Schemas['ReadyResponse']
 
-export interface BillingInfo {
-  total_quota: number
-  remaining_quota: number
-  used_quota: number
-  total_calls: number
-}
+// ---------------------------------------------------------------------------
+// 枚举常量
+//
+// 全部对照 Go 源码手写，不用 spec —— docs/apifox/openapi.yaml 的 role 参数描述
+// 写的是「1=user, 10=admin, 100=super admin」，与实际实现不符。
+// ---------------------------------------------------------------------------
 
-export interface SettingEntry {
-  id: number
-  key: string
-  value: string
-  created_at: string
-  updated_at: string
-}
-
+/** internal/common/constants.go: RoleUser=0, RoleAdmin=1, RoleSuper=2 */
 export const UserRole = {
   User: 0,
   Admin: 1,
   SuperAdmin: 2
 } as const
 
+/** internal/common/constants.go */
 export const UserStatus = {
   Disabled: 0,
   Enabled: 1
 } as const
 
+/** internal/common/constants.go */
 export const TokenStatus = {
   Disabled: 0,
   Enabled: 1
 } as const
 
+/** internal/common/constants.go */
 export const ChannelType = {
   OpenAI: 1,
   Azure: 2,
@@ -256,14 +234,66 @@ export const ChannelType = {
   OpenAICompat: 100
 } as const
 
+export const CHANNEL_TYPE_LABELS: Record<number, string> = {
+  1: 'OpenAI',
+  2: 'Azure',
+  3: 'Claude',
+  4: 'Gemini',
+  5: 'Qwen',
+  6: 'DeepSeek',
+  7: 'xAI',
+  8: 'RouterX',
+  100: 'OpenAI 兼容'
+}
+
+/** internal/common/constants.go */
 export const ChannelStatus = {
   Disabled: 0,
   Enabled: 1,
   ManualOff: 2
 } as const
 
+/** internal/common/constants.go */
 export const LogStatus = {
   Unknown: 0,
   Success: 1,
   Failed: 2
 } as const
+
+export const CHANNEL_HEALTH_LABELS: Record<string, string> = {
+  healthy: '健康',
+  disabled: '已禁用',
+  tripped: '已熔断',
+  probing: '探测中'
+}
+
+export const CHANNEL_HEALTH_REASON_LABELS: Record<string, string> = {
+  ok: '正常',
+  manual_status: '人工禁用',
+  error_count_threshold: '错误数超阈值',
+  cooldown_elapsed: '冷却结束待探测'
+}
+
+export const USAGE_SOURCE_LABELS: Record<string, string> = {
+  '': '未知',
+  upstream: '上游返回',
+  minimum: '最低计费',
+  adapter: 'adapter 解析',
+  tokenizer: '本地分词',
+  estimate: '本地估算'
+}
+
+// ---------------------------------------------------------------------------
+// 辅助
+// ---------------------------------------------------------------------------
+
+/** 与 internal/handler/setting_handler.go:165 的 isSensitiveSetting 对齐。 */
+const SENSITIVE_SETTING_PARTS = [
+  'secret', 'password', 'token', 'api_key', 'apikey',
+  'private_key', 'webhook_secret', 'client_secret', 'payment'
+]
+
+export function isSensitiveSettingKey(key: string): boolean {
+  const lower = key.toLowerCase()
+  return SENSITIVE_SETTING_PARTS.some(part => lower.includes(part))
+}

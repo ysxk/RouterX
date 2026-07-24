@@ -14,7 +14,8 @@
     "generate": "bun ./scripts/ensure-bun.mjs && nuxt generate",
     "preview": "bun ./scripts/ensure-bun.mjs && nuxt preview",
     "lint": "bun ./scripts/ensure-bun.mjs && eslint .",
-    "typecheck": "bun ./scripts/ensure-bun.mjs && nuxt typecheck"
+    "typecheck": "bun ./scripts/ensure-bun.mjs && nuxt typecheck",
+    "gen:api": "bun ./scripts/ensure-bun.mjs && openapi-typescript ../docs/apifox/openapi.yaml -o app/types/openapi.d.ts"
   },
   "dependencies": {
     "nuxt": "^4.4.0",
@@ -27,6 +28,7 @@
   "devDependencies": {
     "@nuxt/eslint": "^1.4.2",
     "@vue/tsconfig": "^0.8.0",
+    "openapi-typescript": "^7.13.0",
     "typescript": "~5.8.0"
   }
 }
